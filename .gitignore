@@ -1,4 +1,3 @@
-/target/
 .venv/
 __pycache__/
 .DS_Store
@@ -7,3 +6,9 @@ __pycache__/
 .prompt.txt
 .runner.sh
 .status
+.run.log
+*.DONE
+target/
+*.log
+*.dta
+.ruff_cache/

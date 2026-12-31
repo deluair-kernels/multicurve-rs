@@ -452,3 +452,258 @@ fn shifted_overnight_telescopes_and_differentiates() -> Result<()> {
     near(q[0], (0.16_f64 / 365.).exp_m1() * 365. / 4., 1e-14);
     difference(&m, &[0.03, 0.05])
 }
+
+#[test]
+fn tension_limits_and_adjoint() -> Result<()> {
+    let p = [0.01, 0.04];
+    let value = |method| grid(method, &[1., 2.]).discount(&p, 0.5);
+    near(value(Method::Tension(0.))?, value(Method::LogCubic)?, 1e-15);
+    near(
+        value(Method::Tension(1e-7))?,
+        value(Method::LogCubic)?,
+        1e-15,
+    );
+    near(
+        value(Method::Tension(1e6))?,
+        value(Method::LogLinear)?,
+        1e-8,
+    );
+    assert!(value(Method::Tension(-1.)).is_err());
+    // For a unit grid the sole interior curvature follows from slope continuity.
+    let z = 2.0_f64;
+    let m = 0.02 * z * z / (2. * (z / z.tanh() - 1.));
+    let y = 0.005 + m * ((z / 2.).sinh() / z.sinh() - 0.5) / (z * z);
+    near(value(Method::Tension(z))?, (-y).exp(), 1e-15);
+    let mut market = dual();
+    market.grids[0] = grid(Method::Tension(1.5), &[0.75, 2.5]);
+    difference(&market, &[0.02, 0.09, 0.04, 0.08])
+}
+
+#[test]
+fn mixed_fixing_future_and_zero_ladder() -> Result<()> {
+    let obs = vec![
+        Observation::Known {
+            rate: 0.04,
+            weight: 0.1,
+        },
+        Observation::Projected {
+            fixing: period(0., 0.5),
+            weight: 0.5,
+        },
+    ];
+    let market = Market {
+        grids: vec![grid(Method::MeetingSteps, &[0., 0.25])],
+        instruments: vec![
+            Instrument::Deposit {
+                curve: 0,
+                period: period(0., 0.25),
+            },
+            Instrument::CompoundedFuture {
+                curve: 0,
+                observations: obs,
+                convexity: 0.00035,
+            },
+        ],
+    };
+    let p = [0.05, 0.06];
+    let q = market.quotes(&p)?;
+    near(
+        q[1],
+        100. * (1. - 0.00035 - (1.004 * 0.0275_f64.exp() - 1.) / 0.6),
+        5e-14,
+    );
+    near(market.instruments[1].bp()?, -0.01, 0.);
+    difference(&market, &p)?;
+    let fit = market.calibrate(&q, &[0.01; 2], Options::default())?;
+    let ladder = market.zero_ladder(&fit, 0, 1.)?;
+    for i in 0..2 {
+        let zero = |bump: f64| -> Result<f64> {
+            let mut bumped = q.clone();
+            bumped[i] += bump;
+            let fit = market.calibrate(&bumped, &p, Options::default())?;
+            Ok(-market.grids[0].discount(&fit.parameters, 1.)?.ln())
+        };
+        near(ladder[i], (zero(1e-5)? - zero(-1e-5)?) / 2e-5, 1e-8);
+    }
+    assert!(fit.covariance(Covariance::HC0).is_err());
+    Ok(())
+}
+
+#[test]
+fn weighted_fit_and_sandwich_identities() -> Result<()> {
+    use Covariance::*;
+    let market = Market {
+        grids: vec![grid(Method::LogLinear, &[1.])],
+        instruments: vec![
+            Instrument::Deposit {
+                curve: 0,
+                period: period(0., 1.)
+            };
+            4
+        ],
+    };
+    let q = [0.01, 0.03, 0.05, 0.07];
+    let weighted = market.least_squares(&q, &[0.], &[1., 1., 1., 3.], Options::default())?;
+    near(weighted.parameters[0], 0.05_f64.ln_1p(), 1e-12);
+    near(weighted.buckets(&[1.], &[1.; 4])?[3], 0.5 / 1.05, 1e-12);
+    near(weighted.leverage[3], 0.5, 1e-12);
+    assert!(market
+        .least_squares(&q, &[0.], &[0.; 4], Options::default())
+        .is_err());
+    let fit = market.least_squares(&q, &[0.], &[1.; 4], Options::default())?;
+    let scale = (4. * 1.04_f64).powi(2);
+    let groups = [1, 1, 2, 2];
+    for (method, expected) in [
+        (HC0, 0.002),
+        (HC1, 0.002 / 0.75),
+        (HC2, 0.002 / 0.75),
+        (HC3, 0.002 / 0.75_f64.powi(2)),
+        (Hac(0), 0.002),
+        (Hac(1), 0.0025),
+        (CRV1(&groups), 0.0064),
+        (CRV2(&groups), 0.0064),
+        (CRV3(&groups), 0.0064),
+    ] {
+        near(fit.covariance(method)?[0][0] * scale, expected, 1e-13);
+    }
+    let wild = Wild {
+        draws: 4096,
+        seed: 42,
+    };
+    near(fit.covariance(wild)?[0][0] * scale, 0.002, 0.00015);
+    assert!(fit.covariance(CRV2(&[0; 4])).is_err());
+    assert!(fit.covariance(Hac(4)).is_err());
+    Ok(())
+}
+
+#[test]
+fn json_sofr_and_missing_quotes() -> Result<()> {
+    let book = || Request::read(&include_bytes!("../../../examples/sofr.json")[..]).unwrap();
+    let (_, fit) = book().fit()?;
+    near(fit.parameters[0], 0.03994440224723611, 1e-12);
+    near(fit.parameters[1], 0.04223057013819068, 1e-12);
+    assert!(fit
+        .standard_errors(Covariance::HC3)?
+        .iter()
+        .all(|x| *x > 0.));
+    let mut partial = book();
+    partial.target[4] = None;
+    let (active, fit) = partial.fit()?;
+    assert_eq!(active[4], 5);
+    assert_eq!(fit.inverse[1].len(), 15);
+    let mut singular = book();
+    singular.target[..7].fill(None);
+    assert!(matches!(singular.fit(), Err(Error::Singular)));
+    Ok(())
+}
+
+#[test]
+fn csv_filters_and_short_final_block() -> Result<()> {
+    use history::*;
+    let read = |first: &str| {
+        let head = (1..=30)
+            .map(|i| format!(",SVENPY{i:02}"))
+            .collect::<String>();
+        let row = ",4".repeat(29);
+        let csv = format!("Date{head}\r\n2024-02-28,NaN{row}\n2024-02-29,{first}{row}\n");
+        History::read(csv.as_bytes())
+    };
+    assert!(read("inf").is_err());
+    assert!(read("bad").is_err());
+    assert!(read("").is_err());
+    let data = read("\"4\"")?;
+    assert_eq!(data.skipped, 1);
+    let mut fit = data.workspace();
+    data.strip(&mut fit)?;
+    assert!(Strip::row(&fit, 1).is_err());
+    let row = Strip::row(&fit, 0)?;
+    near(row[29], 1.02_f64.powi(-60), 1e-14);
+    near(row[30..].iter().sum(), -30. * 1.02_f64.powi(-61), 1e-12);
+    let data = read("-0.5")?;
+    data.strip(&mut fit)?;
+    assert!(Strip::row(&fit, 0)?[0] > 1.);
+    Ok(())
+}
+
+#[test]
+fn empirical_strip_matches_global_ift() -> Result<()> {
+    use history::*;
+    use std::io::BufRead;
+    let archive = include_bytes!("../../../data/gsw.csv.gz");
+    let reader = || std::io::BufReader::new(flate2::read::GzDecoder::new(&archive[..]));
+    let data = History::read(reader())?;
+    let mut blocks = data.workspace();
+    data.strip(&mut blocks)?;
+    let curve = Grid {
+        method: Method::LogLinear,
+        knots: (1..=30).map(f64::from).collect(),
+    };
+    let fixed: Vec<_> = (1..=60)
+        .map(|i| {
+            let pay = f64::from(i) / 2.;
+            Coupon {
+                period: period(pay - 0.5, pay),
+                pay,
+            }
+        })
+        .collect();
+    let mut market = Market {
+        grids: vec![curve],
+        instruments: vec![],
+    };
+    for i in 1..=30 {
+        // Single telescoping floating factor, semiannual fixed payments.
+        let pay = i as f64;
+        let float = Leg {
+            discount: 0,
+            projection: 0,
+            coupons: vec![Float {
+                coupon: Coupon {
+                    period: period(0., pay),
+                    pay,
+                },
+                observations: vec![],
+            }],
+        };
+        market.instruments.push(Instrument::Swap {
+            float,
+            fixed: fixed[..2 * i].to_vec(),
+        });
+    }
+    let mut index = 0;
+    for line in reader().lines().skip(1) {
+        let line = line.unwrap();
+        if line.contains("NA") {
+            continue;
+        }
+        if index == 0 || line.starts_with("2011-08-03") || index == data.dates.len() - 1 {
+            let q: Vec<_> = line
+                .split(',')
+                .skip(1)
+                .take(30)
+                .map(|x| x.parse::<f64>().unwrap() / 100.)
+                .collect();
+            let initial: Vec<_> = q
+                .iter()
+                .enumerate()
+                .map(|(i, v)| v * (i + 1) as f64)
+                .collect();
+            let fit = market.calibrate(
+                &q,
+                &initial,
+                Options {
+                    tolerance: 1e-14,
+                    ..Options::default()
+                },
+            )?;
+            let row = Strip::row(&blocks, index)?;
+            for i in 0..30 {
+                near((-fit.parameters[i]).exp(), row[i], 1e-12);
+                near(-row[29] * fit.inverse[29][i], row[i + 30], 1e-10);
+            }
+        }
+        index += 1;
+    }
+    assert_eq!(index, 10252);
+    Ok(())
+}

@@ -1,52 +1,93 @@
 # multicurve-rs
 
-Calibrate discount, projection and collateral curves together and map swap PV risk back to the input quotes. The Rust workspace uses only the standard library. Both crates forbid unsafe code.
+Calibrate discount, projection and collateral curves together, price a swap, and map its exposure back to native market quotes. The Rust workspace includes a general cash-flow solver and a specialized historical Treasury strip. Both crates forbid unsafe code.
 
-## Quickstart
+## Run locally
 
-Use stable Rust with Clippy and rustfmt. The verification script also uses Clang and uv with Python 3.11+, NumPy, SciPy and Ruff.
+Use stable Rust with rustfmt and Clippy. Fetch locked dependencies once before offline verification. The local checks use Bash, Clang, Ruff, Python 3.11+ with NumPy and SciPy, and R when available. Set `PYTHON` to select an interpreter.
 
 ```sh
-cargo test --release --offline
-cargo run --release -p multicurve-cli -- annual 1 0.03 0.04
-cargo run --release -p multicurve-cli -- steps 1 0.25 0.5 0.02 0.03
-bash scripts/verify.sh
+cargo fetch --locked
+cargo build --release --locked
+target/release/multicurve-cli fit examples/sofr.json
+target/release/multicurve-cli history data/gsw.csv.gz
+target/release/multicurve-cli history data/gsw.csv.gz 1 target/panel.bin 4
+./scripts/verify.sh
 ```
 
-These examples are mathematical inputs. For `annual`, pass a repeat count, then N annual-pay OIS par rates for maturities 1 through N, then N annual-pay term swap par rates. Each coupon accrues one year. With one maturity the exact integrated forwards are `ln(1.03)` and `ln(1.04)`. For `steps`, pass a repeat count, N regime end times in years and N simple forward rates over consecutive intervals starting at zero. Both return JSON with fitted parameters, inverse Jacobian, iteration count, maximum absolute quote residual and total elapsed nanoseconds after warmup.
+`history` accepts plain or gzipped numeric CSV with an increasing Date column and SVENPY01 through SVENPY30 in percent. Extra columns are ignored. Simple quoted cells are accepted. Embedded delimiters and multiline fields are unsupported. Empty, dot, NA, N/A or NaN yields skip a date. Invalid numbers, infinities, duplicate dates and infeasible strips cause CLI errors. Output includes counts, last-date discounts and risk, and batch times in ns. The optional binary file contains 60 little-endian doubles per complete date, 30 annual discounts then 30 derivatives of D(30) per **decimal** par rate. Arguments after the input are runs, output path, workers and panels per batch.
 
-For `cubic` or `convex`, pass N, N knot times, N integrated forwards and one or more query times. Output is a JSON array of discount factors.
+## Empirical results
+
+The [data manifest](data/MANIFEST.md) identifies both snapshots and extraction steps. The [GSW panel](data/gsw.csv.gz) supplies 307,560 Federal Reserve fitted Treasury par yields across 1985–2026. We exclude 463 incomplete dates. Each date uses semiannual payments at half-year intervals, log-linear discount interpolation and an implicit origin of D(0) = 1. The independent comparison column is the published 30Y continuous zero. The gap below is stripped minus published. Rows show the first date, minimum and maximum 10Y minus 2Y slopes, and the last date.
+
+Of 10,252 complete dates, 995 had a 10Y par yield below 2Y. The stripped 30Y continuous zero yield differed from SVENY30 by 0.0297 bp on average in absolute value (maximum 9.6967 bp).
+
+| Date | 2Y par % | 10Y par % | 10Y − 2Y bp | 30Y DF | Zero gap bp |
+|---|---:|---:|---:|---:|---:|
+| 1985-11-25 | 8.5122 | 9.9044 | 139.22 | 0.0396291 | -0.1159 |
+| 2023-07-03 | 4.9898 | 3.9550 | -103.48 | 0.2984181 | 0.0066 |
+| 2008-11-03 | 1.2848 | 4.5728 | 328.80 | 0.3180215 | -0.0113 |
+| 2026-12-18 | 4.7713 | 5.0447 | 27.34 | 0.1893388 | -0.0009 |
+
+### Full-panel kernel timings
+
+| Engine | Median ms | Time / Rust 1 | Time / Rust 4 | Max absolute difference | Checksum difference |
+|---|---:|---:|---:|---:|---:|
+| rust-1 | 0.342789 | 1.000× | 2.844× | 0 | 0 |
+| rust-4 | 0.120542 | 0.352× | 1.000× | 0 | 0 |
+| clang-1 | 0.375563 | 1.096× | 3.116× | 0 | 0 |
+| clang-4 | 0.120375 | 0.351× | 0.999× | 0 | 0 |
+| R | 8.677125 | 25.313× | 71.984× | 1.066e-14 | 0 |
+| numpy | 1.951927 | 5.694× | 16.193× | 1.066e-14 | 0 |
+
+The maximum zero gap occurred on 2011-08-03. Both Rust solvers agree on that date. An annual grid with geometric midpoints need not reconstruct the published continuous fit. The largest absolute par repricing error across the panel was 6.04e-16 in decimal rates.
+
+[Recorded results](benchmarks/results.json) are from one Apple M4, 10 cores, 16 GiB, macOS 27.3.1. Each median is per panel across nine in-process batches of 16 panels after warmup. Times exclude parsing, process and thread startup, and serialization. Native workers process disjoint 128-date blocks with identical padding, using Rust release with native CPU tuning and Clang `-O3 -mcpu=native`. The four-worker clock spans the first worker start to the last finish. NumPy and base R vectorize over dates in one process. Both allocate intermediate arrays during evaluation. Native implementations reuse output buffers.
+
+A ratio above one favors Rust at the indicated worker count. Single-worker Rust beat Clang in this run. Four-worker medians differed by less than 0.2%, with Clang slightly ahead. The 10× target against NumPy required four Rust workers. Results are sensitive to scheduling and cache residency. All 615,120 outputs are compared to single-worker Rust. The checksum sums those values with Python `math.fsum`. Complex-step differentiation checks all 30 buckets every 257th date. These timings cover the Treasury strip and its terminal hedge ladder only. No licensed Bloomberg engine or live dealer book was benchmarked.
+
+Run `./scripts/verify.sh --record` on the benchmark Mac to replace the receipt, then copy its printed tables above and rerun ordinary verification. Ordinary verification runs parity without rewriting the receipt. The older six-maturity annual case remains a separate conformance check against SciPy and C.
+
+### Realized SOFR
+
+[The SOFR example](examples/sofr.json) fits two levels to 16 consecutive overnight intervals from December 1 through December 23, 2026. The split on December 10 is a modeling choice. The final observation supplies the end date only. Each fixing has equal weight, ACT/360 accrual and ACT/365F time. Rates are continuously compounded on that time axis.
+
+| Interval starts | Observations | Fitted level |
+|---|---:|---:|
+| Dec 1–9 | 7 | 3.994440% |
+| Dec 10–22 | 9 | 4.223057% |
+
+The maximum absolute fixing residual was 8.0063 bp. This describes realized fixings. It gives no estimate of meeting probabilities. Regenerate the JSON with `python3 scripts/sofr.py > examples/sofr.json`. Verification compares the levels and full linearized inverse to an independent SciPy and NumPy calculation.
 
 ## Build a market
 
-The [integration tests](crates/multicurve-core/tests/engine.rs) contain executable examples for calibration, schedules and hedging.
+The [integration tests](crates/multicurve-core/tests/engine.rs) exercise the library. The JSON command accepts the same [market types](crates/multicurve-core/src/market.rs) via [Request](crates/multicurve-core/src/input.rs). A minimal one-year deposit and forward-start FRA book looks like this.
 
-1. Add a `Grid` per curve in `Market.grids`. Indices identify curves. For example, use separate grids for €STR discounting and EURIBOR 3M and 6M projection. Supply the appropriate conventions and fixings for SOFR, SONIA, TONA or TIBOR legs. Index names carry no implicit conventions.
-2. Generate coupons with `dates::Calendar::schedule` or supply explicit periods and payment times. The calendar uses Saturday and Sunday plus your holiday set. Choose forward or backward generation, month-end anchoring, business-day rolls and payment lag. Use `Date::next_imm` for monthly or quarterly third Wednesdays. The time axis is ACT/365F. Accruals support ACT/360, ACT/365F, ACT/ACT ISDA, 30E/360 and US 30/360.
-3. Set each floating leg's discount and projection indices independently. Empty observations use the forward discount ratio, including telescoping OIS. Use `Calendar::overnight` for daily compounding with lookback, observation shift, lockout and historical fixings. Use `Average` for arithmetic fixing averages across meetings. Use `Deposit` for simple deposits or forward-start FRA rates. Futures use 100 minus 100 times the convexity-adjusted rate.
-4. Supply one instrument per unknown to `Market::calibrate`. Flatten parameters in grid order. Standard grids store negative log discount factors with an implicit origin. Meeting grids start at zero and store absolute continuously compounded regime rates. Use Newton with backtracking or damped Levenberg–Marquardt. Both solve by orthogonal rotations and require a nonsingular final Jacobian.
-5. Call `Market::swap_pv` for a receive-floating swap's PV and gradient. Pass the gradient and signed shocks to `Fit::buckets`. For model quotes Q and parameters x the inverse is dx/dQ = (dQ/dx)⁻¹. Each bucket is the PV gradient times that column times its shock. A +1 bp rate move is +0.0001 for decimal rates and −0.01 for futures prices. Supply FX shocks in outright price units.
+```json
+{
+  "market": {
+    "grids": [{"knots": [1, 2], "method": "LogLinear"}],
+    "instruments": [
+      {"Deposit": {"curve": 0, "period": {"start": 0, "end": 1, "accrual": 1}}},
+      {"Deposit": {"curve": 0, "period": {"start": 1, "end": 2, "accrual": 1}}}
+    ]
+  },
+  "target": [0.03, 0.035],
+  "initial": [0.02, 0.04],
+  "weights": [1, 1],
+  "options": {"algorithm": {"LevenbergMarquardt": {"lambda": 0.001}}}
+}
+```
 
-FX points equal forward minus spot in domestic units per foreign unit. For constant-notional cross-currency swaps, use spot-equivalent notionals and a foreign discount curve under the chosen collateral agreement. Basis spreads accrue on the first leg. Principal exchanges occur at the accrual boundaries.
+- **Grids** use zero-based indices. Store integrated forwards (−ln DF) at positive knots, flattened in grid order. `MeetingSteps` uses regime starts beginning at zero and absolute continuous rates. Its final regime persists. Other grids reject extrapolation. Choices include `LogLinear`, natural `LogCubic`, [Hagan–West monotone convex](https://bank.uni-hohenheim.de/uploads/media/Hagan_and_West__2006__-_Interpolation_Methods_for_Curve_Construction.pdf) without positivity clipping, and `{"Tension": 2.0}` for a natural hyperbolic spline with tension per year. Zero tension recovers the cubic.
+- **Schedules** come from explicit periods or `dates::Calendar` with supplied holidays, rolls, month-end rules, stubs and payment lags. Select ACT/360, ACT/365F, ACT/ACT ISDA, US 30/360 or 30E/360. `Date::next_imm` finds third Wednesdays. Supply conventions for each SOFR, €STR, SONIA, TONA, SARON, EURIBOR, Term SOFR or BBSW index. Names carry no implicit rules.
+- **Floating legs** select independent discount and projection grids. Empty observations telescope through the forward discount ratio. `Calendar::overnight` supports fixings, lookback, shift and lockout. `Average` takes arithmetic fixing averages. `Future` uses one simple forward and `CompoundedFuture` combines known and projected observations. Both quote 100 × (1 − rate − supplied convexity).
+- **Basis** is the spread on the first leg. Set exchanges for constant-notional cross-currency swaps with spot-equivalent notionals and the appropriate collateral discount curves. Principal exchanges are at accrual boundaries. FX points are forward minus spot, domestic units per foreign unit.
+- **Calibration** accepts decimal rates and native futures or FX prices. JSON null targets drop corresponding instruments. Output `active` maps the surviving quote columns to original indices. Optional positive weights multiply squared errors. Scale unlike units explicitly. `Market::calibrate` requires a square fit. `least_squares` accepts additional quotes. Backtracking Newton or Gauss–Newton and damped LM use dense SVD. Singular values at or below machine epsilon × row count × largest singular value are excluded. The final design must have full column rank. Inspect condition number, leverage, target-minus-model residuals and weighted RSS.
+- **Risk** uses the exact inverse quote Jacobian at a regular square solution. `Market::zero_ladder` returns zero sensitivities at any supported maturity. `Market::swap_pv` returns receive-floating PV and gradient. `Fit::buckets` multiplies that gradient by the inverse and signed quote shocks. Use +0.0001 for rates, −0.01 for futures, explicit FX units. At nonzero residuals the weighted pseudoinverse gives Gauss–Newton sensitivity, omitting residual curvature. At interpolation branch changes a unique derivative may fail to exist.
+- **Inference** for overidentified fits uses `Fit::covariance` or `standard_errors` with HC0–HC3, CRV1–CRV3, Bartlett HAC or a seeded one-step wild bootstrap. HAC uses input order. Cluster corrections assume identity working covariance after weighting. CRV3 uses the uncentered (G−1)/G correction. Bootstrap draws use independent signs on linearized residual scores. Choose a defensible sampling model before interpreting these errors. Exact strips have no residual degrees of freedom.
 
-## Same-host measurements
+Legacy CLI modes remain available. `annual 1 0.03 0.04` fits one annual-pay discount and one projection swap. `steps 1 0.25 0.5 0.02 0.03` fits two consecutive simple forwards. Both take repeat count then paired arrays. `cubic` and `convex` accept knot count, knots, integrated forwards and query times.
 
-[Recorded results](benchmarks/results.json) on Apple M5 Max, Darwin arm64. Median microseconds per calibration including inverse Jacobian, seven batches of 300 warm fits per engine. Process startup, input creation and JSON output are excluded.
-
-| Engine | µs per fit |
-| --- | ---: |
-| rust | 33.465 |
-| scipy | 112.845 |
-| clang | 1.840 |
-
-[Python driver](benchmarks/parity.py) derives quotes from two quadratic integrated forward functions. Each system has six annual OIS and six annual term swaps. Rust uses a general cash-flow engine with reverse accumulation for log-linear swaps. SciPy uses a vectorized analytic Jacobian, HYBR and a dense solve. [Clang -O3](benchmarks/reference.c) uses fixed-size arrays, cumulative derivatives and pivoted elimination specialized to this workload. The specialized C implementation is fastest. The comparison covers one schedule shape and one host. No live market feed or commercial engine was used.
-
-Verification checks all parameters, repriced quotes, the full inverse and both interpolators. It leaves the receipt unchanged. To remeasure after verification, run `OPENBLAS_NUM_THREADS=1 VECLIB_MAXIMUM_THREADS=1 uv run --with scipy python benchmarks/parity.py --record` and refresh the table from the new medians.
-
-## Boundaries
-
-- Natural cubic interpolation acts on log discounts. [Hagan and West (2006)](https://bank.uni-hohenheim.de/uploads/media/Hagan_and_West__2006__-_Interpolation_Methods_for_Curve_Construction.pdf) monotone convex interpolation integrates piecewise forward corrections without positive-rate clipping. Neither guarantees positive forwards. Standard grids reject extrapolation. The last meeting regime persists.
-- Gradients are analytic within the selected interpolation branch. At a branch change a unique derivative may fail to exist. Risk is first order. The solver uses native quote units, a dense square system and no statistical weighting.
-- Supply market holidays, meeting dates, fixing histories, futures convexity and contractual overrides. No live calendar service, FX reset notionals, option model or probabilities of policy decisions are included. Validate conventions and risk against your own book before trading.
-
-MIT licensed. See the [codebase ledger](docs/CODEBASE_LEDGER.md).
+The general engine is dense and intended for modest curve systems. Supply exchange calendars, futures convexity, contractual conventions and historical fixings. There is no live feed, resettable FX notional model or guaranteed positive-forward constraint. See the [codebase ledger](docs/CODEBASE_LEDGER.md). MIT licensed.

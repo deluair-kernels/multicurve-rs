@@ -1,4 +1,5 @@
 #![forbid(unsafe_code)]
+mod history;
 use multicurve_core::*;
 use std::{env, hint::black_box, time::Instant};
 
@@ -46,7 +47,21 @@ fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
     let mut args = env::args().skip(1);
     let mode = args
         .next()
-        .ok_or("usage: multicurve-cli annual|steps REPEATS VALUES... or cubic|convex N KNOTS... PARAMETERS... TIMES...")?;
+        .ok_or("usage: multicurve-cli fit BOOK.json or history CSV[.gz] [RUNS [OUTPUT.bin [WORKERS [BATCH]]]] or annual|steps REPEATS VALUES... or cubic|convex N KNOTS... PARAMETERS... TIMES...")?;
+    if mode == "fit" {
+        let input = Request::read(std::io::BufReader::new(std::fs::File::open(
+            args.next().ok_or("expected JSON path")?,
+        )?))?;
+        if args.next().is_some() {
+            return Err("usage: fit BOOK.json".into());
+        }
+        let (active, fit) = input.fit()?;
+        println!("{}", serde_json::json!({"active":active,"fit":fit}));
+        return Ok(());
+    }
+    if mode == "history" {
+        return history::run(args);
+    }
     let reps: usize = args.next().ok_or("missing repeat count")?.parse()?;
     let q = args
         .map(|s| s.parse::<f64>())

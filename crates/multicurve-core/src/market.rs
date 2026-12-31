@@ -1,5 +1,6 @@
-use crate::{check, curve::Curve, sum, Error, Grid, Result, D};
-#[derive(Clone, Copy, Debug)]
+use crate::{check, curve::Curve, Accumulator, Error, Grid, Result, D};
+#[derive(serde::Deserialize, Clone, Copy, Debug)]
+#[serde(deny_unknown_fields)]
 pub struct Period {
     pub start: f64,
     pub end: f64,
@@ -21,29 +22,34 @@ impl Period {
         Ok((c.integral(self.end)? - c.integral(self.start)?).growth())
     }
 }
-#[derive(Clone, Debug)]
+#[derive(serde::Deserialize, Clone, Debug)]
+#[serde(deny_unknown_fields)]
 pub struct Coupon {
     pub period: Period,
     pub pay: f64,
 }
 /// Empty observations use a single forward factor (also telescoped OIS).
-#[derive(Clone, Debug)]
+#[derive(serde::Deserialize, Clone, Debug)]
+#[serde(deny_unknown_fields)]
 pub struct Float {
     pub coupon: Coupon,
     pub observations: Vec<Observation>,
 }
-#[derive(Clone, Copy, Debug)]
+#[derive(serde::Deserialize, Clone, Copy, Debug)]
+#[serde(deny_unknown_fields)]
 pub enum Observation {
     Known { rate: f64, weight: f64 },
     Projected { fixing: Period, weight: f64 },
 }
-#[derive(Clone, Debug)]
+#[derive(serde::Deserialize, Clone, Debug)]
+#[serde(deny_unknown_fields)]
 pub struct Leg {
     pub discount: usize,
     pub projection: usize,
     pub coupons: Vec<Float>,
 }
-#[derive(Clone, Debug)]
+#[derive(serde::Deserialize, Clone, Debug)]
+#[serde(deny_unknown_fields)]
 pub enum Instrument {
     Deposit {
         curve: usize,
@@ -53,6 +59,12 @@ pub enum Instrument {
     Future {
         curve: usize,
         period: Period,
+        convexity: f64,
+    },
+    /// Mixed realized and projected daily fixings. Price in index points.
+    CompoundedFuture {
+        curve: usize,
+        observations: Vec<Observation>,
         convexity: f64,
     },
     Swap {
@@ -95,6 +107,22 @@ impl Observation {
         Ok((v.finite()?, w))
     }
 }
+fn overnight_amount(obs: &[Observation], curve: &Curve, compound: bool) -> Result<(D, D)> {
+    check(!obs.is_empty(), "observations")?;
+    let mut amount = Accumulator::default();
+    let mut weight = Accumulator::default();
+    for o in obs {
+        let (v, w) = o.amount(curve)?;
+        weight.push(D(w, 0.));
+        if compound {
+            check(v.0 > -1., "compound factor")?;
+            amount.push(v + amount.total * v);
+        } else {
+            amount.push(v);
+        }
+    }
+    Ok((amount.total.finite()?, weight.total.finite()?))
+}
 impl Coupon {
     fn df(&self, c: &Curve) -> Result<D> {
         self.period.validate()?;
@@ -106,8 +134,8 @@ impl Leg {
     fn value(&self, c: &Book, exchange: bool) -> Result<(D, D)> {
         let d = get(c, self.discount)?;
         let f = get(c, self.projection)?;
-        let mut flows = Vec::new();
-        let mut ann = Vec::new();
+        let mut flows = Accumulator::default();
+        let mut ann = Accumulator::default();
         check(!self.coupons.is_empty(), "empty leg")?;
         let mut prev = 0.;
         for p in &self.coupons {
@@ -119,20 +147,14 @@ impl Leg {
             let amount = if p.observations.is_empty() {
                 cp.period.factor(f)?
             } else {
-                let mut total = D::default();
-                for o in &p.observations {
-                    let (v, _) = o.amount(f)?;
-                    check(v.0 > -1., "compound factor")?;
-                    total = total + v + total * v;
-                }
-                total
+                overnight_amount(&p.observations, f, true)?.0
             };
             flows.push(df * amount);
         }
         if exchange {
             flows.push(d.df(prev)? - d.df(self.coupons[0].coupon.period.start)?);
         }
-        Ok((sum(flows), sum(ann)))
+        Ok((flows.total.finite()?, ann.total.finite()?))
     }
 }
 impl Instrument {
@@ -149,15 +171,15 @@ impl Instrument {
                     - period.factor(get(c, *curve)?)? * (100. / period.accrual)
             }
             Swap { float, fixed } => {
-                let mut ann = Vec::new();
+                let mut ann = Accumulator::default();
                 let mut prev = 0.;
                 for cp in fixed {
                     check(cp.period.start >= prev, "fixed schedule")?;
                     prev = cp.period.end;
                     ann.push(cp.df(get(c, float.discount)?)? * cp.period.accrual);
                 }
-                check(!ann.is_empty(), "empty fixed leg")?;
-                float.value(c, false)?.0 / sum(ann)
+                check(!fixed.is_empty(), "empty fixed leg")?;
+                float.value(c, false)?.0 / ann.total.finite()?
             }
             Basis {
                 first,
@@ -187,12 +209,16 @@ impl Instrument {
                 observations,
             } => {
                 let f = get(c, *curve)?;
-                let a = observations
-                    .iter()
-                    .map(|o| o.amount(f))
-                    .collect::<Result<Vec<_>>>()?;
-                check(!a.is_empty(), "observations")?;
-                sum(a.iter().map(|v| v.0)) / sum(a.iter().map(|v| D(v.1, 0.)))
+                let (a, w) = overnight_amount(observations, f, false)?;
+                a / w
+            }
+            CompoundedFuture {
+                curve,
+                observations,
+                convexity,
+            } => {
+                let (a, w) = overnight_amount(observations, get(c, *curve)?, true)?;
+                D(100. * (1. - convexity), 0.) - (a / w) * 100.
             }
         }
         .finite()
@@ -200,13 +226,14 @@ impl Instrument {
     /// Native quote change for a +1 bp rate move. FX points require explicit scaling.
     pub fn bp(&self) -> Result<f64> {
         match self {
-            Self::Future { .. } => Ok(-0.01),
+            Self::Future { .. } | Self::CompoundedFuture { .. } => Ok(-0.01),
             Self::FxPoints { .. } => Err(Error::Invalid("specify FX shock")),
             _ => Ok(0.0001),
         }
     }
 }
-#[derive(Clone, Debug)]
+#[derive(serde::Deserialize, Clone, Debug)]
+#[serde(deny_unknown_fields)]
 pub struct Market {
     pub grids: Vec<Grid>,
     pub instruments: Vec<Instrument>,
@@ -341,14 +368,30 @@ impl Market {
                 .map(|(i, &x)| D(x, if i + offset == j { 1. } else { 0. }))
                 .collect::<Vec<_>>();
             let c = g.prepare(&nodes)?;
-            let a = sum(fixed
-                .iter()
-                .map(|cp| Ok(cp.df(&c)? * cp.period.accrual))
-                .collect::<Result<Vec<_>>>()?);
+            let mut ann = Accumulator::default();
+            for cp in fixed {
+                ann.push(cp.df(&c)? * cp.period.accrual);
+            }
+            let a = ann.total;
             let v = (D(quote - strike, q) * a * notional).finite()?;
             pv = v.0;
             grad.push(v.1);
         }
         Ok((pv, grad))
+    }
+}
+
+impl Market {
+    /// Derivatives of the continuously compounded zero at t with respect
+    /// to each native quote, including off-knot and meeting-step exposure.
+    pub fn zero_ladder(&self, fit: &crate::Fit, curve: usize, t: f64) -> Result<Vec<f64>> {
+        check(t > 0. && t.is_finite(), "zero maturity")?;
+        let gradient = (0..self.size())
+            .map(|i| {
+                let book = self.curves(&fit.parameters, Some(i))?;
+                Ok(get(&book, curve)?.integral(t)?.1 / t)
+            })
+            .collect::<Result<Vec<_>>>()?;
+        fit.buckets(&gradient, &vec![1.; self.instruments.len()])
     }
 }

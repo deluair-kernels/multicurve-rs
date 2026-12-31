@@ -1,14 +1,16 @@
 use crate::{check, sum, Result, D};
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(serde::Deserialize, Clone, Copy, Debug, PartialEq)]
 pub enum Method {
     LogLinear,
     LogCubic,
+    /// Natural hyperbolic tension spline on integrated forwards, per year.
+    Tension(f64),
     MonotoneConvex,
     MeetingSteps,
 }
 /// Knots are positive maturities for integrated forwards (-ln DF).
 /// MeetingSteps instead takes regime start times including zero and absolute rates.
-#[derive(Clone, Debug)]
+#[derive(serde::Deserialize, Clone, Debug)]
 pub struct Grid {
     pub knots: Vec<f64>,
     pub method: Method,
@@ -48,13 +50,22 @@ impl Grid {
         let h = |i: usize| self.knots[i] - if i == 0 { 0. } else { self.knots[i - 1] };
         let slope = |i: usize| (y[i + 1] - y[i]) * (1. / h(i));
         match self.method {
-            Method::LogCubic => {
+            Method::LogCubic | Method::Tension(_) => {
+                let tension = if let Method::Tension(v) = self.method {
+                    v
+                } else {
+                    0.
+                };
+                check(tension.is_finite() && tension >= 0., "tension")?;
                 // Thomas elimination for natural spline second derivatives.
                 let mut u = vec![0.; n];
                 for i in 1..n {
-                    let r = 1. / (2. * (h(i - 1) + h(i)) - h(i - 1) * u[i - 1]);
-                    u[i] = h(i) * r;
-                    aux[i] = ((slope(i) - slope(i - 1)) * 6. - aux[i - 1] * h(i - 1)) * r;
+                    let (dl, ol) = coefficients(h(i - 1), tension);
+                    let (dr, or) = coefficients(h(i), tension);
+                    let r = 1. / (dl + dr - ol * u[i - 1]);
+                    check(r > 0. && r.is_finite(), "ill-scaled spline")?;
+                    u[i] = or * r;
+                    aux[i] = (slope(i) - slope(i - 1) - aux[i - 1] * ol) * r;
                 }
                 for i in (1..n).rev() {
                     aux[i] = aux[i] - aux[i + 1] * u[i];
@@ -103,6 +114,9 @@ impl Curve<'_> {
         let dy = self.y[i + 1] - self.y[i];
         let linear = self.y[i] + dy * x;
         match self.g.method {
+            Method::Tension(v) => {
+                linear + (a * basis(1. - x, v * h) + b * basis(x, v * h)) * (h * h)
+            }
             Method::LogCubic => {
                 linear + (a * ((1. - x).powi(3) - (1. - x)) + b * (x * x * x - x)) * (h * h / 6.)
             }
@@ -157,5 +171,32 @@ impl Curve<'_> {
         if i > 0 {
             gradient[i - 1] += (1. - x) * adjoint;
         }
+    }
+}
+
+// Matching first derivatives of the two adjacent segments. Series avoid
+// cancellation near the cubic limit. Scaled exponentials avoid sinh overflow.
+fn coefficients(h: f64, tension: f64) -> (f64, f64) {
+    let z = tension * h;
+    let w = z * z;
+    if z < 0.01 {
+        (
+            h * (1. / 3. - w / 45. + 2. * w * w / 945.),
+            h * (1. / 6. - 7. * w / 360. + 31. * w * w / 15120.),
+        )
+    } else {
+        let ratio = 2. * z * (-z).exp() / (-(-2. * z).exp_m1());
+        (h * (z / z.tanh() - 1.) / w, h * (1. - ratio) / w)
+    }
+}
+fn basis(x: f64, z: f64) -> f64 {
+    let w = z * z;
+    if z < 0.01 {
+        let a = x * x;
+        x * (a - 1.)
+            * (1. / 6. + w * (3. * a - 7.) / 360. + w * w * (3. * a * a - 18. * a + 31.) / 15120.)
+    } else {
+        let ratio = (z * (x - 1.)).exp() * (-2. * z * x).exp_m1() / (-2. * z).exp_m1();
+        (ratio - x) / w
     }
 }

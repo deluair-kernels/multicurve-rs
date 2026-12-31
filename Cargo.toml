@@ -9,3 +9,6 @@ license = "MIT"
 
 [profile.release]
 strip = "none"
+opt-level = 3
+lto = "fat"
+codegen-units = 1

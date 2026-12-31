@@ -1,23 +1,16 @@
-"""Run from the workspace root. Only --record replaces the benchmark receipt."""
+"""Analytic conformance only. See history.py for empirical measurements."""
 
-import datetime
 import json
-import os
-import platform
-import statistics
 import subprocess
-import sys
 import time
 from pathlib import Path
 
 import numpy as np
-import scipy
 from scipy.integrate import quad
 from scipy.interpolate import CubicSpline
 from scipy.linalg import solve
 from scipy.optimize import root
 
-record = sys.argv[1:] == ["--record"]
 n = 6
 t = np.arange(1.0, n + 1)
 # Exact test functions I_d(t)=.025t+.001t^2 and I_p(t)=I_d(t)+.005t+.0002t^2.
@@ -81,52 +74,15 @@ def measure(name, reps):
         float(np.max(abs(residual))),
         float(np.max(abs(inv - reference))),
     ]
-    if not np.all(np.array(errors) < [1e-11, 1e-12, 1e-9]):
+    if not np.all(np.array(errors) < [1e-11, 1e-12, 1e-10]):
         raise ArithmeticError((name, errors))
     return ns / reps, errors
 
 
 reference = np.linalg.inv(model(exact.ravel())[1])
-receipt = Path("benchmarks/results.json")
-reps = 300 if record else 1
-engines = ["rust", "scipy", "clang"]
-samples = {k: [] for k in engines}
-errors = {}
-for i in range(7 if record else 1):
-    for key in engines[i % 3 :] + engines[: i % 3]:
-        elapsed, errors[key] = measure(key, reps)
-        samples[key].append(elapsed)
-print("max abs errors [parameter, quote, inverse]", errors)
-if record:
-    data = dict(
-        utc=datetime.datetime.now(datetime.timezone.utc).isoformat(),
-        os=platform.system(),
-        arch=platform.machine(),
-        python=platform.python_version(),
-        rust=run("rustc", "--version"),
-        clang=run("clang", "--version").splitlines()[0],
-        scipy=scipy.__version__,
-        numpy=np.__version__,
-        repeats_per_sample=reps,
-        quotes=q.tolist(),
-        max_abs_errors_parameter_quote_inverse=errors,
-        ns_per_fit=samples,
-        median_us={k: statistics.median(v) / 1000 for k, v in samples.items()},
-    )
-    if os.getenv("BENCH_CPU"):
-        data["cpu"] = os.environ["BENCH_CPU"]
-    receipt.write_text(json.dumps(data, indent=2, allow_nan=False) + "\n")
-    print(data["median_us"])
-else:
-    data = json.loads(receipt.read_text())
-    np.testing.assert_allclose(q, data["quotes"], atol=1e-15, rtol=0)
-    for k in engines:
-        v = statistics.median(data["ns_per_fit"][k]) / 1000
-        if (
-            v != data["median_us"][k]
-            or f"| {k} | {v:.3f} |" not in Path("README.md").read_text()
-        ):
-            raise ValueError("benchmark table drift")
+for key in ["rust", "scipy", "clang"]:
+    _, errors = measure(key, 1)
+    print(key, "annual conformance errors", errors)
 
 # Independent checks against natural splines and quadrature of piecewise forwards.
 
@@ -189,3 +145,30 @@ for values in [
             else [convex_discount(knots, values, s) for s in times]
         )
         np.testing.assert_allclose(actual, expected, atol=2e-14, rtol=0)
+
+# Fit the two realized overnight levels by solving independent first-order
+# conditions, then check the complete weighted linearization.
+book = json.loads(Path("examples/sofr.json").read_text())
+periods = [v["Deposit"]["period"] for v in book["market"]["instruments"]]
+dt = np.array([p["end"] - p["start"] for p in periods])
+accrual = np.array([p["accrual"] for p in periods])
+breakpoint = book["market"]["grids"][0]["knots"][1]
+group = np.array([int(p["start"] >= breakpoint) for p in periods])
+target = np.array(book["target"])
+
+
+def gradient(x):
+    growth = x[group] * dt
+    errors = np.expm1(growth) / accrual - target
+    return np.bincount(group, weights=errors * np.exp(growth) * dt / accrual)
+
+
+ref = root(gradient, book["initial"], tol=1e-12)
+assert ref.success
+fit = json.loads(run("target/release/multicurve-cli", "fit", "examples/sofr.json"))[
+    "fit"
+]
+j = np.eye(2)[group] * (np.exp(ref.x[group] * dt) * dt / accrual)[:, None]
+np.testing.assert_allclose(fit["parameters"], ref.x, rtol=0, atol=1e-10)
+np.testing.assert_allclose(fit["inverse"], np.linalg.pinv(j), rtol=0, atol=1e-10)
+print("SOFR levels", fit["parameters"], "max residual", fit["residual"])

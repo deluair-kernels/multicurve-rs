@@ -2,6 +2,7 @@
 //! Times are years from valuation. Rates are decimals unless specified.
 mod curve;
 pub mod dates;
+pub mod history;
 mod market;
 mod solve;
 pub use curve::*;
@@ -78,13 +79,27 @@ impl D {
         D(self.0.exp_m1(), self.1 * self.0.exp())
     }
 }
-fn sum(xs: impl IntoIterator<Item = D>) -> D {
-    let (mut s, mut c) = (D::default(), D::default());
-    for x in xs {
-        let y = x - c;
-        let t = s + y;
-        c = (t - s) - y;
-        s = t;
-    }
-    s
+#[derive(Default)]
+struct Accumulator {
+    total: D,
+    correction: D,
 }
+impl Accumulator {
+    fn push(&mut self, x: D) {
+        let y = x - self.correction;
+        let t = self.total + y;
+        self.correction = (t - self.total) - y;
+        self.total = t;
+    }
+}
+fn sum(xs: impl IntoIterator<Item = D>) -> D {
+    let mut a = Accumulator::default();
+    for x in xs {
+        a.push(x);
+    }
+    a.total
+}
+mod input;
+pub use input::*;
+mod inference;
+pub use inference::*;
