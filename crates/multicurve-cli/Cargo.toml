@@ -1,0 +1,8 @@
+[package]
+name = "multicurve-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+multicurve-core = { path = "../multicurve-core" }

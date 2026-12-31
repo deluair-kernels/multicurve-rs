@@ -1,0 +1,9 @@
+/target/
+.venv/
+__pycache__/
+.DS_Store
+.events.jsonl
+.last.md
+.prompt.txt
+.runner.sh
+.status
